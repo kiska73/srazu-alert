@@ -89,6 +89,24 @@ the device ID (per-device, as before).
   the other devices drop it on their next sync (before 2027-01-01 a
   server alert could only be replaced, never deleted from the app).
 
+## Favourites + lines sync (2027-01-01)
+
+The starred pairs and their saved lines (sync line + ruler) follow the
+user across devices too, like the alerts. One prefs blob per owner
+(chat ID, else device ID), stored in `prefs.json` (or the `prefs` row
+in Postgres):
+
+- `GET /prefs?chatId=...&device_id=...` → `{ "status": "ok", "prefs": {...} }`
+  with `favorites` (symbols), `lines` (sync-line price per symbol),
+  `rulers` (ruler price per symbol) and `updated_at` (ms) — or `prefs: null`
+  for a user with nothing stored yet.
+- `POST /prefs` with `{ chatId, device_id, prefs: {...} }` stores the
+  blob. Last-write-wins by `updated_at`: a stale push (older than what
+  is stored) is ignored and answered with `ignored: true`, so a slow
+  device cannot overwrite a newer change. The app pushes the whole blob
+  on every change (star/un-star, line or ruler placed/moved — debounced)
+  and pulls it on startup, when coming back to the app, and once a minute.
+
 ## Deploy on Render (important)
 
 On 2026-12-22 the live service at `https://srazu-alert.onrender.com`

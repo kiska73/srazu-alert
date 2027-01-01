@@ -135,6 +135,38 @@ function saveProUsers() {
     }
     return Promise.resolve();
 }
+// === PREFS SYNC (2027-01-01) ===
+// Favourites + saved lines (sync line + ruler) per user, so they follow
+// the user across devices like the alerts do. One blob per owner
+// (chatId or device_id): { favorites: [symbols], lines: {SYMBOL: price},
+// rulers: {SYMBOL: price}, updated_at: ms }. Last-write-wins: the app
+// pushes the whole blob on every change (debounced) and pulls it on
+// startup, when coming back, and once a minute. A user edits one device
+// at a time, so the last change winning is the right trade-off.
+const PREFS_FILE = process.env.RENDER ? "/data/prefs.json" : path.join(__dirname, "prefs.json");
+let prefsData = {};
+function loadPrefs() {
+    try {
+        if (fs.existsSync(PREFS_FILE)) prefsData = JSON.parse(fs.readFileSync(PREFS_FILE, "utf8"));
+    } catch (e) {
+        console.error("❌ Errore caricamento prefs:", e.message);
+        prefsData = {};
+    }
+}
+let prefsFilePath = PREFS_FILE;
+function savePrefs() {
+    if (dbMode === "postgres") return dbSave("prefs", prefsData);
+    try {
+        fs.writeFileSync(prefsFilePath, JSON.stringify(prefsData, null, 2));
+    } catch (e) {
+        if (prefsFilePath !== path.join(__dirname, "prefs.json")) {
+            prefsFilePath = path.join(__dirname, "prefs.json");
+            try { fs.writeFileSync(prefsFilePath, JSON.stringify(prefsData, null, 2)); return Promise.resolve(); } catch (e2) {}
+        }
+        console.error("❌ Errore salvataggio prefs:", e.message);
+    }
+    return Promise.resolve();
+}
 // One database write, serialized: saves are rare (an alert set, a
 // trial used, a payment), but two of them overlapping could land out
 // of order and overwrite a newer state with an older one. Never
@@ -172,15 +204,17 @@ async function initStorage() {
             const rows = {};
             for (const r of res.rows) rows[r.key] = r.value;
             if (Object.keys(rows).length === 0) {
-                loadData(); loadTrials(); loadProUsers();
+                loadData(); loadTrials(); loadProUsers(); loadPrefs();
                 await dbSave("alerts", alertsData);
                 await dbSave("trials", trialsData);
                 await dbSave("pro_users", proUsers);
+                await dbSave("prefs", prefsData);
                 console.log("🗄️ Database PostgreSQL collegato (inizializzato dai file).");
             } else {
                 if (rows.alerts) alertsData = rows.alerts;
                 if (rows.trials) trialsData = rows.trials;
                 if (rows.pro_users) proUsers = rows.pro_users;
+                if (rows.prefs) prefsData = rows.prefs;
                 if (!alertsData.active_alerts) alertsData.active_alerts = [];
                 console.log(`🗄️ Database PostgreSQL collegato: ${alertsData.active_alerts.length} alert, ${Object.keys(trialsData).length} trial, ${Object.keys(proUsers).length} Pro.`);
             }
@@ -192,7 +226,7 @@ async function initStorage() {
             if (dbPool) { try { await dbPool.end(); } catch (_) {} dbPool = null; }
         }
     }
-    loadData(); loadTrials(); loadProUsers();
+    loadData(); loadTrials(); loadProUsers(); loadPrefs();
     console.log(`📂 File JSON: ${alertsData.active_alerts.length} alert.`);
 }
 function isPro(chatId, device_id) {
@@ -210,6 +244,14 @@ function trialKey(chatId, device_id) {
     if (chatId) return "chat:" + String(chatId).trim();
     if (device_id) return "device:" + String(device_id).trim();
     return null;
+}
+
+// How many alerts this user has active right now — shown at the bottom
+// of every Telegram message, so the user sees how many are left.
+function countUserAlerts(chatId, device_id) {
+    const ownerKey = trialKey(chatId, device_id);
+    if (!ownerKey) return 0;
+    return alertsData.active_alerts.filter(a => trialKey(a.chatId, a.device_id) === ownerKey).length;
 }
 
 // === API ROUTES ===
@@ -289,7 +331,8 @@ app.post("/set_alert", async (req, res) => {
                                 `<b>Pair:</b> ${upperSymbol}\n` +
                                 `<b>Level was:</b> $${delLevel}\n` +
                                 `<b>Exchange:</b> ${lowerExchange.toUpperCase()}` +
-                                (oldAlert.note ? `\n<b>Note:</b> ${escHtml(oldAlert.note)}` : "");
+                                (oldAlert.note ? `\n<b>Note:</b> ${escHtml(oldAlert.note)}` : "") +
+                                `\n<b>Active alerts:</b> ${countUserAlerts(chatId, device_id)}`;
                 try {
                     await axios.post(`https://api.telegram.org/bot${cleanToken}/sendMessage`, {
                         chat_id: chatId,
@@ -369,7 +412,8 @@ app.post("/set_alert", async (req, res) => {
                                 `<b>Pair:</b> ${upperSymbol}\n` +
                                 `<b>${levelLabel}</b> $${confirmLevel}\n` +
                                 `<b>Exchange:</b> ${lowerExchange.toUpperCase()}` +
-                                (note ? `\n<b>Note:</b> ${escHtml(note)}` : "");
+                                (note ? `\n<b>Note:</b> ${escHtml(note)}` : "") +
+                                `\n<b>Active alerts:</b> ${countUserAlerts(chatId, device_id)}`;
 
             try {
                 await axios.post(`https://api.telegram.org/bot${cleanToken}/sendMessage`, {
@@ -395,6 +439,35 @@ app.get("/alerts", (req, res) => {
     if (!ownerKey) return res.json({ status: "ok", alerts: [] });
     const mine = alertsData.active_alerts.filter(a => trialKey(a.chatId, a.device_id) === ownerKey);
     res.json({ status: "ok", alerts: mine });
+});
+
+// PREFS SYNC 2027-01-01 — the user's favourites + saved lines
+// (sync line + ruler), so a pair starred on the PC shows up starred on
+// the phone, with its lines at the same levels. One blob per owner.
+app.get("/prefs", (req, res) => {
+    const ownerKey = trialKey(req.query.chatId, req.query.device_id);
+    if (!ownerKey) return res.json({ status: "ok", prefs: null });
+    res.json({ status: "ok", prefs: prefsData[ownerKey] || null });
+});
+app.post("/prefs", async (req, res) => {
+    const ownerKey = trialKey(req.body.chatId, req.body.device_id);
+    if (!ownerKey) return res.status(400).json({ error: "no_owner" });
+    const incoming = req.body.prefs || {};
+    const updatedAt = incoming.updated_at || Date.now();
+    const existing = prefsData[ownerKey];
+    // Last-write-wins: a stale push (older than what is stored) is
+    // ignored, so a slow device cannot overwrite a newer change.
+    if (existing && existing.updated_at && existing.updated_at > updatedAt) {
+        return res.json({ status: "ok", updated_at: existing.updated_at, ignored: true });
+    }
+    prefsData[ownerKey] = {
+        favorites: Array.isArray(incoming.favorites) ? incoming.favorites.filter(s => typeof s === "string").slice(0, 500) : [],
+        lines: (incoming.lines && typeof incoming.lines === "object") ? incoming.lines : {},
+        rulers: (incoming.rulers && typeof incoming.rulers === "object") ? incoming.rulers : {},
+        updated_at: updatedAt,
+    };
+    await savePrefs();
+    res.json({ status: "ok", updated_at: updatedAt });
 });
 
 app.get("/debug", (req, res) => res.json(alertsData));
@@ -593,13 +666,17 @@ async function fetchPerSymbol(exchange, symbols) {
 async function sendAlertMessage(alert, currentPrice, precision) {
     try {
         // The trigger message shows the ALERT level (the price that was
-        // crossed), not the sync-line price.
+        // crossed), not the sync-line price. The count is the alerts
+        // left AFTER this one fired (it is still in the list at send
+        // time, so subtract it).
         const level = alert.alert_price.toFixed(precision);
+        const remaining = Math.max(0, countUserAlerts(alert.chatId, alert.device_id) - 1);
         const text = `🚨 <b>${alert.symbol} Approaching level!</b>\n\n` +
                      `<b>Level:</b> $${level}\n` +
                      `<b>Current price:</b> $${currentPrice.toFixed(precision)}\n` +
                      `<b>Exchange:</b> ${alert.exchange.toUpperCase()}` +
-                     (alert.note ? `\n<b>Note:</b> ${escHtml(alert.note)}` : "");
+                     (alert.note ? `\n<b>Note:</b> ${escHtml(alert.note)}` : "") +
+                     `\n<b>Active alerts:</b> ${remaining}`;
         let link = "";
         let buttonText = "";
         if (alert.exchange === "bybit") {
