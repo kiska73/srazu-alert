@@ -253,18 +253,54 @@ app.post("/set_alert", async (req, res) => {
     // Without a chat ID it falls back to the device ID (per-device).
     const ownerKey = trialKey(chatId, device_id);
     // Was there already an alert for this pair? A re-set (same pair,
-    // new price — e.g. changing the level from the panel) is a MOVE,
-    // not a new alert, so it must NOT eat another free trial alert.
-    // The drag already sends trial_use:false; the panel Set must not
-    // count twice either. Capture it before the filter removes it.
-    const hadAlert = alertsData.active_alerts.some(a =>
+    // new price — e.g. changing the level from the panel, or dragging
+    // the line) is a MOVE, not a new alert, so it must NOT eat another
+    // free trial alert. The drag already sends trial_use:false; the
+    // panel Set must not count twice either. Capture the old alert
+    // before the filter removes it: its price and note are needed for
+    // the "Modified" / "Deleted" Telegram messages and the refund.
+    const oldAlert = alertsData.active_alerts.find(a =>
         trialKey(a.chatId, a.device_id) === ownerKey && a.symbol === upperSymbol
     );
+    const hadAlert = !!oldAlert;
     alertsData.active_alerts = alertsData.active_alerts.filter(a =>
         !(trialKey(a.chatId, a.device_id) === ownerKey && a.symbol === upperSymbol)
     );
 
     if (finalAlertPrice === null || finalAlertPrice === undefined || finalAlertPrice === 0) {
+        // The alert is being deleted. If it never fired (it is still
+        // in the list — a fired alert is already removed when it
+        // triggers), refund the free trial: the user changed their mind
+        // before the alert arrived, so they get it back. And tell them
+        // on Telegram that it is gone. A retry of the same removal
+        // finds nothing (hadAlert false), so it can never refund or
+        // message twice.
+        if (hadAlert) {
+            if (!isPro(chatId, device_id)) {
+                const key = trialKey(chatId, device_id);
+                if (key && trialsData[key] && trialsData[key].used > 0) {
+                    trialsData[key].used -= 1;
+                    await saveTrials();
+                }
+            }
+            if (req.body.quiet !== true) {
+                const delLevel = oldAlert.alert_price.toFixed(oldAlert.alert_price < 1 ? 6 : 2);
+                const delText = `🗑️ <b>Alert Deleted</b>\n\n` +
+                                `<b>Pair:</b> ${upperSymbol}\n` +
+                                `<b>Level was:</b> $${delLevel}\n` +
+                                `<b>Exchange:</b> ${lowerExchange.toUpperCase()}` +
+                                (oldAlert.note ? `\n<b>Note:</b> ${escHtml(oldAlert.note)}` : "");
+                try {
+                    await axios.post(`https://api.telegram.org/bot${cleanToken}/sendMessage`, {
+                        chat_id: chatId,
+                        text: delText,
+                        parse_mode: "HTML"
+                    });
+                } catch (e) {
+                    console.error("❌ Errore messaggio eliminazione Telegram:", e.response?.data || e.message);
+                }
+            }
+        }
         await saveData();
         return res.json({ status: "removed" });
     }
@@ -313,28 +349,37 @@ app.post("/set_alert", async (req, res) => {
 
     await saveData();
 
-    // Conferma Telegram in inglese. Skipped when the app re-sends an
-    // alert it already activated (a sync re-push or a drag): the user
-    // would get an "Alert Activated" for a change they already made.
+    // Telegram message in English. Skipped when the app re-sends an
+    // alert quietly (a sync re-push): the user already knows.
+    // A brand-new alert gets "Alert Activated"; a re-set of an existing
+    // alert (panel Set again, or dragging the line) gets "Alert
+    // Modified" with the new level. Re-setting the very same level
+    // says nothing — there is nothing to report.
     if (req.body.quiet !== true) {
-        // The confirmation shows the ALERT level (the price that will
+        // The message shows the ALERT level (the price that will
         // trigger it), not the sync-line price. The sync price is only
         // where the green line sits on the chart.
         const confirmLevel = finalAlertPrice.toFixed(finalAlertPrice < 1 ? 6 : 2);
-        const confirmText = `✅ <b>Alert Activated</b>\n\n` +
-                            `<b>Pair:</b> ${upperSymbol}\n` +
-                            `<b>Alert level:</b> $${confirmLevel}\n` +
-                            `<b>Exchange:</b> ${lowerExchange.toUpperCase()}` +
-                            (note ? `\n<b>Note:</b> ${escHtml(note)}` : "");
+        const isModification = hadAlert && oldAlert && oldAlert.alert_price !== finalAlertPrice;
+        const isSameLevel = hadAlert && oldAlert && oldAlert.alert_price === finalAlertPrice;
+        if (!isSameLevel) {
+            const title = isModification ? '✏️ <b>Alert Modified</b>' : '✅ <b>Alert Activated</b>';
+            const levelLabel = isModification ? 'New level:' : 'Alert level:';
+            const confirmText = `${title}\n\n` +
+                                `<b>Pair:</b> ${upperSymbol}\n` +
+                                `<b>${levelLabel}</b> $${confirmLevel}\n` +
+                                `<b>Exchange:</b> ${lowerExchange.toUpperCase()}` +
+                                (note ? `\n<b>Note:</b> ${escHtml(note)}` : "");
 
-        try {
-            await axios.post(`https://api.telegram.org/bot${cleanToken}/sendMessage`, {
-                chat_id: chatId,
-                text: confirmText,
-                parse_mode: "HTML"
-            });
-        } catch (e) {
-            console.error("❌ Errore conferma Telegram:", e.response?.data || e.message);
+            try {
+                await axios.post(`https://api.telegram.org/bot${cleanToken}/sendMessage`, {
+                    chat_id: chatId,
+                    text: confirmText,
+                    parse_mode: "HTML"
+                });
+            } catch (e) {
+                console.error("❌ Errore conferma Telegram:", e.response?.data || e.message);
+            }
         }
     }
 
