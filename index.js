@@ -14,7 +14,7 @@ app.use(cors());
 // so the JSON parser is skipped for that one route (see below).
 app.use((req, res, next) => {
     if (req.path === "/stripe-webhook") return next();
-    express.json({ verify: (req, res, buf) => { req.rawBody = buf; } })(req, res, next);
+    express.json({ limit: "5mb", verify: (req, res, buf) => { req.rawBody = buf; } })(req, res, next);
 });
 
 const PORT = process.env.PORT || 10000;
@@ -254,6 +254,43 @@ function countUserAlerts(chatId, device_id) {
     return alertsData.active_alerts.filter(a => trialKey(a.chatId, a.device_id) === ownerKey).length;
 }
 
+// === ALERT PHOTOS (2027-01-01) ===
+// When an alert fires, the Telegram message must include a photo of the
+// charts with the levels. The server can't screenshot (the charts live
+// in the user's browser), so the app captures the 4 charts as one JPEG
+// when the alert is set or moved and sends it with set_alert. The photo
+// is saved as a file — never in alerts.json, which must stay small —
+// and attached to the trigger message via sendPhoto. It is deleted when
+// the alert is deleted or after it fires.
+const PHOTOS_DIR = process.env.RENDER ? "/data/photos" : path.join(__dirname, "photos");
+function photoPathFor(ownerKey, symbol) {
+    const safe = String(ownerKey).replace(/[^A-Za-z0-9_-]/g, "_") + "_" + String(symbol).toUpperCase();
+    return path.join(PHOTOS_DIR, safe + ".jpg");
+}
+function saveAlertPhoto(ownerKey, symbol, photoDataUrl) {
+    // Returns the saved file path, or null when the photo is missing or
+    // not a JPEG data URL. A bad photo must never break the alert.
+    try {
+        if (typeof photoDataUrl !== "string") return null;
+        const m = photoDataUrl.match(/^data:image\/jpeg;base64,([A-Za-z0-9+/=]+)$/);
+        if (!m) return null;
+        const buf = Buffer.from(m[1], "base64");
+        if (buf.length < 100 || buf.length > 5 * 1024 * 1024) return null;
+        // JPEG magic bytes FF D8 FF.
+        if (buf[0] !== 0xFF || buf[1] !== 0xD8 || buf[2] !== 0xFF) return null;
+        fs.mkdirSync(PHOTOS_DIR, { recursive: true });
+        const file = photoPathFor(ownerKey, symbol);
+        fs.writeFileSync(file, buf);
+        return file;
+    } catch (e) {
+        console.error("❌ Errore salvataggio foto alert:", e.message);
+        return null;
+    }
+}
+function deleteAlertPhoto(filePath) {
+    try { if (filePath && fs.existsSync(filePath)) fs.unlinkSync(filePath); } catch (e) {}
+}
+
 // === API ROUTES ===
 // Escape user text for Telegram's HTML parse mode, so a note with
 // <, > or & can't break the message.
@@ -318,6 +355,8 @@ app.post("/set_alert", async (req, res) => {
         // finds nothing (hadAlert false), so it can never refund or
         // message twice.
         if (hadAlert) {
+            // PHOTO 2027-01-01 — the alert is gone, its photo goes too.
+            if (oldAlert.photo_path) deleteAlertPhoto(oldAlert.photo_path);
             if (!isPro(chatId, device_id)) {
                 const key = trialKey(chatId, device_id);
                 if (key && trialsData[key] && trialsData[key].used > 0) {
@@ -331,7 +370,7 @@ app.post("/set_alert", async (req, res) => {
                                 `<b>Pair:</b> ${upperSymbol}\n` +
                                 `<b>Level was:</b> $${delLevel}\n` +
                                 `<b>Exchange:</b> ${lowerExchange.toUpperCase()}` +
-                                (oldAlert.note ? `\n<b>Note:</b> ${escHtml(oldAlert.note)}` : "") +
+                                `\n<b>Note:</b> ${escHtml(oldAlert.note || "")}` +
                                 `\n<b>Active alerts:</b> ${countUserAlerts(chatId, device_id)}`;
                 try {
                     await axios.post(`https://api.telegram.org/bot${cleanToken}/sendMessage`, {
@@ -372,6 +411,11 @@ app.post("/set_alert", async (req, res) => {
     // compares it with its own last change (last-write-wins), and the
     // response carries it back so the app can align its clock to the
     // server's instead of comparing two different clocks.
+    // PHOTO 2027-01-01 — a valid photo replaces the old one; a
+    // missing or invalid photo leaves the existing photo alone.
+    let photoPath = oldAlert ? oldAlert.photo_path : undefined;
+    const newPhotoPath = saveAlertPhoto(ownerKey, upperSymbol, req.body.photo);
+    if (newPhotoPath) photoPath = newPhotoPath;
     const alertUpdatedAt = Date.now();
     alertsData.active_alerts.push({
         device_id: device_id || "unknown",
@@ -382,6 +426,7 @@ app.post("/set_alert", async (req, res) => {
         token: cleanToken,
         chatId: chatId,
         note: note,
+        photo_path: photoPath,
         triggered: false,
         lastPrice: null,
         // SYNC 2027-01-01 — when this alert was last set or moved.
@@ -412,7 +457,7 @@ app.post("/set_alert", async (req, res) => {
                                 `<b>Pair:</b> ${upperSymbol}\n` +
                                 `<b>${levelLabel}</b> $${confirmLevel}\n` +
                                 `<b>Exchange:</b> ${lowerExchange.toUpperCase()}` +
-                                (note ? `\n<b>Note:</b> ${escHtml(note)}` : "") +
+                                `\n<b>Note:</b> ${escHtml(note)}` +
                                 `\n<b>Active alerts:</b> ${countUserAlerts(chatId, device_id)}`;
 
             try {
@@ -675,7 +720,7 @@ async function sendAlertMessage(alert, currentPrice, precision) {
                      `<b>Level:</b> $${level}\n` +
                      `<b>Current price:</b> $${currentPrice.toFixed(precision)}\n` +
                      `<b>Exchange:</b> ${alert.exchange.toUpperCase()}` +
-                     (alert.note ? `\n<b>Note:</b> ${escHtml(alert.note)}` : "") +
+                     `\n<b>Note:</b> ${escHtml(alert.note || "")}` +
                      `\n<b>Active alerts:</b> ${remaining}`;
         let link = "";
         let buttonText = "";
@@ -692,6 +737,26 @@ async function sendAlertMessage(alert, currentPrice, precision) {
             link = `https://www.okx.com/trade-swap/${alert.symbol.replace(/USDT$/, "").toLowerCase()}-usdt-swap`;
             buttonText = "📱 Open Trade";
         }
+        // PHOTO 2027-01-01 — the trigger message carries the photo of
+        // the charts (captured when the alert was set/moved). Telegram's
+        // caption limit is 1024 chars, so the text is cut there if ever
+        // needed. If the photo is gone or sendPhoto fails, fall back to
+        // the text message so the alert is never lost.
+        if (alert.photo_path && fs.existsSync(alert.photo_path)) {
+            try {
+                const form = new FormData();
+                form.append("chat_id", String(alert.chatId));
+                form.append("caption", text.slice(0, 1024));
+                form.append("parse_mode", "HTML");
+                form.append("photo", new Blob([fs.readFileSync(alert.photo_path)], { type: "image/jpeg" }), "alert.jpg");
+                form.append("reply_markup", JSON.stringify({ inline_keyboard: [[{ text: buttonText, url: link }]] }));
+                await axios.post(`https://api.telegram.org/bot${alert.token}/sendPhoto`, form, { timeout: 10000 });
+                deleteAlertPhoto(alert.photo_path);
+                return true;
+            } catch (e) {
+                console.error(`Errore invio foto alert ${alert.symbol}, ripiego sul testo:`, e.response?.data || e.message);
+            }
+        }
         await axios.post(`https://api.telegram.org/bot${alert.token}/sendMessage`, {
             chat_id: alert.chatId,
             text: text,
@@ -699,6 +764,9 @@ async function sendAlertMessage(alert, currentPrice, precision) {
             disable_web_page_preview: true,
             reply_markup: { inline_keyboard: [[{ text: buttonText, url: link }]] }
         }, { timeout: 3000 });
+        // Delivered as text (no photo, or the photo send failed): the
+        // photo is stale now, clean it up.
+        if (alert.photo_path) deleteAlertPhoto(alert.photo_path);
         return true;
     } catch (e) {
         console.error(`Errore invio alert ${alert.symbol}:`, e.response?.data || e.message);
