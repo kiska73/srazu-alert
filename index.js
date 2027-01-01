@@ -4,9 +4,18 @@ const axios = require("axios");
 const express = require("express");
 const cors = require("cors");
 
+// Stripe is only used to verify webhook signatures (no API calls here),
+// so a placeholder key is fine when no Stripe account is configured yet.
+const stripe = require("stripe")(process.env.STRIPE_SECRET_KEY || "sk_test_placeholder");
+
 const app = express();
 app.use(cors());
-app.use(express.json());
+// The Stripe webhook needs the RAW request body to verify its signature,
+// so the JSON parser is skipped for that one route (see below).
+app.use((req, res, next) => {
+    if (req.path === "/stripe-webhook") return next();
+    express.json({ verify: (req, res, buf) => { req.rawBody = buf; } })(req, res, next);
+});
 
 const PORT = process.env.PORT || 10000;
 const ALERT_FILE = process.env.RENDER ? "/data/alerts.json" : path.join(__dirname, "alerts.json");
@@ -30,30 +39,134 @@ function loadData() {
     }
 }
 
+let alertFilePath = ALERT_FILE;
 function saveData() {
     try {
-        fs.writeFileSync(ALERT_FILE, JSON.stringify(alertsData, null, 2));
+        fs.writeFileSync(alertFilePath, JSON.stringify(alertsData, null, 2));
     } catch (e) {
+        // On Render without a persistent disk, /data does not exist.
+        // Fall back to the local file so alerts still work in memory
+        // and survive a restart on a normal disk.
+        if (alertFilePath !== path.join(__dirname, "alerts.json")) {
+            alertFilePath = path.join(__dirname, "alerts.json");
+            try { fs.writeFileSync(alertFilePath, JSON.stringify(alertsData, null, 2)); return; } catch (e2) {}
+        }
         console.error("❌ Errore salvataggio:", e.message);
     }
 }
 
 loadData();
 
+// === FREE TRIAL (2026-12-26) ===
+// The free app lets a user set 5 alerts for free, then requires Pro.
+// Who used the trial is recorded HERE, on the server, by Telegram chat ID
+// (or device ID when no chat ID is set) — so clearing the app's data or
+// reinstalling does NOT reset the trial. Only a NEW alert set counts
+// (trial_use); dragging the gold line just moves the existing alert and
+// never counts. The Pro build sends pro:true and skips the trial entirely.
+const TRIAL_FILE = process.env.RENDER ? "/data/trials.json" : path.join(__dirname, "trials.json");
+const TRIAL_LIMIT = 5;
+let trialsData = {};
+function loadTrials() {
+    try {
+        if (fs.existsSync(TRIAL_FILE)) trialsData = JSON.parse(fs.readFileSync(TRIAL_FILE, "utf8"));
+    } catch (e) {
+        console.error("❌ Errore caricamento trial:", e.message);
+        trialsData = {};
+    }
+}
+let trialFilePath = TRIAL_FILE;
+function saveTrials() {
+    try {
+        fs.writeFileSync(trialFilePath, JSON.stringify(trialsData, null, 2));
+    } catch (e) {
+        if (trialFilePath !== path.join(__dirname, "trials.json")) {
+            trialFilePath = path.join(__dirname, "trials.json");
+            try { fs.writeFileSync(trialFilePath, JSON.stringify(trialsData, null, 2)); return; } catch (e2) {}
+        }
+        console.error("❌ Errore salvataggio trial:", e.message);
+    }
+}
+loadTrials();
+// === PRO USERS (pagamenti Stripe) ===
+// Who paid, recorded HERE on the server: chat ID Telegram (or device ID).
+// Filled by the Stripe webhook below. The app NEVER decides this itself —
+// the `pro` flag an app sends is ignored for enforcement, because anyone
+// could fake it. Add your own chat ID here to test unlimited alerts:
+//   "chat:<your Telegram chat ID>": { "since": "2026-12-26", "source": "manual" }
+const PRO_FILE = process.env.RENDER ? "/data/pro_users.json" : path.join(__dirname, "pro_users.json");
+let proUsers = {};
+function loadProUsers() {
+    try {
+        if (fs.existsSync(PRO_FILE)) proUsers = JSON.parse(fs.readFileSync(PRO_FILE, "utf8"));
+    } catch (e) {
+        console.error("❌ Errore caricamento pro users:", e.message);
+        proUsers = {};
+    }
+}
+let proFilePath = PRO_FILE;
+function saveProUsers() {
+    try {
+        fs.writeFileSync(proFilePath, JSON.stringify(proUsers, null, 2));
+    } catch (e) {
+        if (proFilePath !== path.join(__dirname, "pro_users.json")) {
+            proFilePath = path.join(__dirname, "pro_users.json");
+            try { fs.writeFileSync(proFilePath, JSON.stringify(proUsers, null, 2)); return; } catch (e2) {}
+        }
+        console.error("❌ Errore salvataggio pro users:", e.message);
+    }
+}
+loadProUsers();
+function isPro(chatId, device_id) {
+    const key = trialKey(chatId, device_id);
+    const entry = key && proUsers[key];
+    if (!entry) return false;
+    // Safety net: even if Stripe's "subscription deleted" webhook is ever
+    // missed (server asleep, network error), Pro still ends on the date the
+    // paid period ends. current_period_end is a Unix timestamp (seconds).
+    if (entry.current_period_end && entry.current_period_end * 1000 <= Date.now()) return false;
+    return true;
+}
+
+function trialKey(chatId, device_id) {
+    if (chatId) return "chat:" + String(chatId).trim();
+    if (device_id) return "device:" + String(device_id).trim();
+    return null;
+}
+
 // === API ROUTES ===
+// Escape user text for Telegram's HTML parse mode, so a note with
+// <, > or & can't break the message.
+function escHtml(s) { return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;"); }
+
 app.post("/set_alert", async (req, res) => {
-    const { device_id, exchange, symbol, alert_price, sync_price, token, chatId } = req.body;
+    const { device_id, exchange, symbol, token, chatId } = req.body;
+    // FIX 2026-12-22 - the app used to send `price`, the server only read
+    // `alert_price`, so every alert arrived as price 0 and was deleted
+    // instead of registered. Accept both names, on both fields.
+    const rawAlertPrice = req.body.alert_price ?? req.body.price;
+    const rawSyncPrice = req.body.sync_price ?? req.body.price;
 
     if (!token || !chatId) {
         return res.status(400).json({ error: "Configurazione Telegram mancante" });
     }
+    if (!symbol) {
+        return res.status(400).json({ error: "Symbol mancante" });
+    }
+    if (rawAlertPrice === null || rawAlertPrice === undefined || isNaN(Number(rawAlertPrice))) {
+        return res.status(400).json({ error: "Prezzo alert mancante o non valido" });
+    }
 
-    const cleanToken = token.trim();
-    const upperSymbol = symbol.toUpperCase();
+    const cleanToken = String(token).trim();
+    // Note on the alert: why it was set (max 200 chars). Stored with the
+    // alert and shown in the Telegram messages, so the user remembers
+    // why when it fires.
+    const note = typeof req.body.note === "string" ? req.body.note.trim().slice(0, 200) : "";
+    const upperSymbol = String(symbol).toUpperCase();
     const lowerExchange = (exchange || "bybit").toLowerCase();
 
-    const finalAlertPrice = alert_price || 0;
-    const finalSyncPrice = sync_price || finalAlertPrice;
+    const finalAlertPrice = Number(rawAlertPrice);
+    const finalSyncPrice = Number(rawSyncPrice ?? finalAlertPrice);
 
     alertsData.active_alerts = alertsData.active_alerts.filter(a =>
         !(a.device_id === device_id && a.symbol === upperSymbol)
@@ -64,6 +177,24 @@ app.post("/set_alert", async (req, res) => {
         return res.json({ status: "removed" });
     }
 
+    // Free-trial enforcement: only a NEW alert set counts, and only for
+    // non-Pro users. A user who already used 5 trial alerts is rejected
+    // here, on the server — the app cannot override it by clearing data.
+    if (!isPro(chatId, device_id) && req.body.trial_use === true) {
+        const key = trialKey(chatId, device_id);
+        if (key) {
+            const rec = trialsData[key] || { used: 0 };
+            if (rec.used >= TRIAL_LIMIT) {
+                return res.status(403).json({ error: "trial_exhausted", trial_used: rec.used, trial_limit: TRIAL_LIMIT });
+            }
+            rec.used += 1;
+            rec.lastUsed = new Date().toISOString();
+            if (!rec.firstUsed) rec.firstUsed = rec.lastUsed;
+            trialsData[key] = rec;
+            saveTrials();
+        }
+    }
+
     alertsData.active_alerts.push({
         device_id: device_id || "unknown",
         exchange: lowerExchange,
@@ -72,6 +203,7 @@ app.post("/set_alert", async (req, res) => {
         sync_price: parseFloat(finalSyncPrice),
         token: cleanToken,
         chatId: chatId,
+        note: note,
         triggered: false,
         lastPrice: null
     });
@@ -83,7 +215,8 @@ app.post("/set_alert", async (req, res) => {
     const confirmText = `✅ <b>Alert Activated</b>\n\n` +
                         `<b>Pair:</b> ${upperSymbol}\n` +
                         `<b>Alert level:</b> $${confirmLevel}\n` +
-                        `<b>Exchange:</b> ${lowerExchange.toUpperCase()}`;
+                        `<b>Exchange:</b> ${lowerExchange.toUpperCase()}` +
+                        (note ? `\n<b>Note:</b> ${escHtml(note)}` : "");
 
     try {
         await axios.post(`https://api.telegram.org/bot${cleanToken}/sendMessage`, {
@@ -100,83 +233,303 @@ app.post("/set_alert", async (req, res) => {
 
 app.get("/debug", (req, res) => res.json(alertsData));
 
+app.get("/health", (req, res) => res.json({ status: "ok", active_alerts: alertsData.active_alerts.length, trial_users: Object.keys(trialsData).length, pro_users: Object.keys(proUsers).length, last_check_ms: lastCheckMs }));
+
+// How many free trial alerts this user (Telegram chat ID, else device ID)
+// has already used. The app reads this on startup so its local count can
+// never go below what the server recorded.
+app.get("/trial_status", (req, res) => {
+    const key = trialKey(req.query.chatId, req.query.device_id);
+    const used = key && trialsData[key] ? trialsData[key].used : 0;
+    res.json({ trial_limit: TRIAL_LIMIT, trial_used: used, trial_remaining: Math.max(0, TRIAL_LIMIT - used), trial_exhausted: used >= TRIAL_LIMIT, is_pro: isPro(req.query.chatId, req.query.device_id) });
+});
+// Stripe webhook: called by Stripe when a subscription is paid (or
+// cancelled). The app's payment links carry ?client_reference_id=<Telegram
+// chat ID or device ID>, so Stripe tells us WHO paid. Signature verified
+// with STRIPE_WEBHOOK_SECRET (Render env var). No secret = rejected.
+app.post("/stripe-webhook", express.raw({ type: "application/json" }), (req, res) => {
+    const secret = process.env.STRIPE_WEBHOOK_SECRET;
+    if (!secret) return res.status(400).json({ error: "webhook not configured" });
+    let event;
+    try {
+        event = stripe.webhooks.constructEvent(req.body, req.headers["stripe-signature"], secret);
+    } catch (e) {
+        console.error("❌ Invalid Stripe signature:", e.message);
+        return res.status(400).json({ error: "invalid signature" });
+    }
+    const obj = event.data.object || {};
+    // Who paid: client_reference_id from the payment link (chat ID digits,
+    // or a device UUID), or the same values in the session metadata.
+    const ref = obj.client_reference_id || obj.metadata?.chatId || obj.metadata?.device_id || null;
+    const key = ref == null ? null
+        : /^\d+$/.test(String(ref)) ? "chat:" + String(ref)
+        : (String(ref).startsWith("chat:") || String(ref).startsWith("device:")) ? String(ref)
+        : "device:" + String(ref);
+    if (event.type === "checkout.session.completed" && key) {
+        proUsers[key] = { since: new Date().toISOString(), source: "stripe", subscription: obj.subscription || null, customer: obj.customer || null };
+        saveProUsers();
+        console.log(`✅ Pro attivato per ${key}`);
+    } else if ((event.type === "customer.subscription.created" || event.type === "customer.subscription.updated") && obj.id) {
+        // The subscription itself carries the paid-period end date. Keep it
+        // on the Pro record so expiry is enforced by date, not only by the
+        // "deleted" event.
+        for (const k of Object.keys(proUsers)) {
+            if (proUsers[k].subscription === obj.id) {
+                if (obj.status === "canceled" || obj.status === "unpaid" || obj.status === "incomplete" || obj.status === "incomplete_expired") {
+                    delete proUsers[k];
+                    console.log(`🚫 Pro rimosso per ${k} (abbonamento ${obj.status})`);
+                } else {
+                    proUsers[k].current_period_end = obj.current_period_end || proUsers[k].current_period_end || null;
+                    proUsers[k].status = obj.status;
+                    console.log(`🔄 Pro aggiornato per ${k}: scade ${proUsers[k].current_period_end ? new Date(proUsers[k].current_period_end * 1000).toISOString().slice(0, 10) : "?"}`);
+                }
+            }
+        }
+        saveProUsers();
+    } else if (event.type === "invoice.paid" && obj.subscription) {
+        // Renewal: the paid invoice carries the new period end.
+        const end = obj.lines?.data?.[0]?.period?.end || null;
+        for (const k of Object.keys(proUsers)) {
+            if (proUsers[k].subscription === obj.subscription && end) {
+                proUsers[k].current_period_end = end;
+                proUsers[k].status = "active";
+                console.log(`🔄 Pro rinnovato per ${k}: scade ${new Date(end * 1000).toISOString().slice(0, 10)}`);
+            }
+        }
+        saveProUsers();
+    } else if (event.type === "customer.subscription.deleted" && obj.id) {
+        for (const k of Object.keys(proUsers)) {
+            if (proUsers[k].subscription === obj.id) { delete proUsers[k]; console.log(`🚫 Pro rimosso per ${k} (abbonamento cancellato)`); }
+        }
+        saveProUsers();
+    }
+    res.json({ received: true });
+});
+
 app.get("/", (req, res) => res.send("Backend running – Legge, monitora e messaggia alert."));
 
 // === LOGICA MONITORAGGIO PREZZI ===
+// Hyperliquid writes its 1000x coins with a lowercase k: kBONK, kPEPE,
+// kSHIB, kLUNC, kFLOKI, kDOGS, kNEIRO (verified live 2026-12-29). The app
+// sends symbols uppercase (KBONKUSDT), so stripping USDT gives KBONK —
+// which Hyperliquid does not know, and the alert would never fire.
+const HL_K_COINS = new Set(['kBONK', 'kPEPE', 'kSHIB', 'kLUNC', 'kFLOKI', 'kDOGS', 'kNEIRO']);
+function hlCoin(symbol) {
+    const base = symbol.replace(/USDT$/, "");
+    if (base.length > 1 && base[0] === 'K' && HL_K_COINS.has('k' + base.slice(1))) return 'k' + base.slice(1);
+    return base;
+}
+// === BATCHED PRICE CHECKS (2027-01-01) ===
+// The old loop fetched the price ONCE PER ALERT, one after another:
+// 1,000 alerts = 1,000 requests per tick, minutes per round, and the
+// rounds piled up. Now the price is fetched ONCE PER EXCHANGE (4
+// requests per tick at most), all alerts are evaluated in memory, and
+// a tick never overlaps the previous one. 10,000 alerts cost the same
+// 4 requests. If a batch fetch fails, that exchange falls back to one
+// request per distinct symbol (the old behaviour), so a broken batch
+// endpoint never kills the alerts.
+let checkRunning = false;
+let lastCheckMs = null;
+
+// Price maps are keyed by the alert's symbol ("BTCUSDT"): each fetcher
+// converts its exchange's native ids into that form.
+async function fetchExchangePrices(exchange, symbols) {
+    try {
+        if (exchange === "binance") {
+            const r = await axios.get("https://fapi.binance.com/fapi/v1/ticker/price", { timeout: 3000 });
+            const map = new Map();
+            for (const t of (Array.isArray(r.data) ? r.data : [])) {
+                const p = parseFloat(t.price);
+                if (t.symbol && isFinite(p)) map.set(t.symbol, p);
+            }
+            if (map.size > 0) return map;
+        } else if (exchange === "hyperliquid") {
+            // One allMids call returns every coin's price at once.
+            const r = await axios.post("https://api.hyperliquid.xyz/info", { type: "allMids" }, { timeout: 3000 });
+            const map = new Map();
+            for (const [coin, mid] of Object.entries(r.data || {})) {
+                const p = parseFloat(mid);
+                // "kBONK" -> "KBONKUSDT", "BTC" -> "BTCUSDT".
+                if (isFinite(p)) map.set(coin.toUpperCase() + "USDT", p);
+            }
+            if (map.size > 0) return map;
+        } else if (exchange === "okx") {
+            const r = await axios.get("https://www.okx.com/api/v5/market/tickers", { params: { instType: "SWAP" }, timeout: 3000 });
+            const map = new Map();
+            for (const t of (r.data?.data || [])) {
+                const p = parseFloat(t.last);
+                if (t.instId && isFinite(p)) map.set(t.instId.replace("-USDT-SWAP", "") + "USDT", p);
+            }
+            if (map.size > 0) return map;
+        } else {
+            // Bybit: up to 1000 tickers per page; linear USDT perps are
+            // ~500, so one page is normally enough.
+            const map = new Map();
+            let cursor = "";
+            for (let page = 0; page < 5; page++) {
+                const r = await axios.get("https://api.bybit.com/v5/market/tickers", { params: { category: "linear", cursor: cursor || undefined }, timeout: 3000 });
+                for (const t of (r.data?.result?.list || [])) {
+                    const p = parseFloat(t.lastPrice);
+                    if (t.symbol && isFinite(p)) map.set(t.symbol, p);
+                }
+                cursor = r.data?.result?.nextPageCursor || "";
+                if (!cursor) break;
+            }
+            if (map.size > 0) return map;
+        }
+    } catch (e) {
+        const status = e.response?.status;
+        if (status === 451 || status === 403 || status === 429) {
+            // The exchange refuses us outright (geo-block, rate limit):
+            // per-symbol requests would fail the same way, so don't
+            // waste a round on them — retry next tick.
+            console.error(`Batch ${exchange} rifiutato (${status}), salto il fallback`);
+            return new Map();
+        }
+        console.error(`Batch ${exchange} fallito, passo al per-simbolo:`, e.message);
+    }
+    return fetchPerSymbol(exchange, symbols);
+}
+
+// Fallback: one request per distinct symbol, 10 at a time.
+async function fetchPerSymbol(exchange, symbols) {
+    const map = new Map();
+    const list = [...symbols];
+    for (let i = 0; i < list.length; i += 10) {
+        const chunk = list.slice(i, i + 10);
+        const results = await Promise.all(chunk.map(async (sym) => {
+            try {
+                let price;
+                if (exchange === "binance") {
+                    const r = await axios.get(`https://fapi.binance.com/fapi/v1/ticker/price?symbol=${sym}`, { timeout: 3000 });
+                    price = parseFloat(r.data.price);
+                } else if (exchange === "hyperliquid") {
+                    const r = await axios.post("https://api.hyperliquid.xyz/info", { type: "allMids" }, { timeout: 3000 });
+                    price = parseFloat(r.data[hlCoin(sym)]);
+                } else if (exchange === "okx") {
+                    const instId = sym.replace(/USDT$/, "") + "-USDT-SWAP";
+                    const r = await axios.get(`https://www.okx.com/api/v5/market/ticker?instId=${instId}`, { timeout: 3000 });
+                    price = parseFloat(r.data?.data?.[0]?.last || 0);
+                } else {
+                    const r = await axios.get(`https://api.bybit.com/v5/market/tickers?category=linear&symbol=${sym}`, { timeout: 3000 });
+                    price = parseFloat(r.data.result.list[0].lastPrice);
+                }
+                return [sym, price];
+            } catch (e) { return [sym, NaN]; }
+        }));
+        for (const [sym, price] of results) if (isFinite(price)) map.set(sym, price);
+    }
+    return map;
+}
+
+// The Telegram message for a triggered alert. Returns true when the
+// message was delivered; false leaves the alert to retry next tick.
+async function sendAlertMessage(alert, currentPrice, precision) {
+    try {
+        const level = alert.sync_price.toFixed(precision);
+        const text = `🚨 <b>${alert.symbol} Approaching level!</b>\n\n` +
+                     `<b>Level:</b> $${level}\n` +
+                     `<b>Current price:</b> $${currentPrice.toFixed(precision)}\n` +
+                     `<b>Exchange:</b> ${alert.exchange.toUpperCase()}` +
+                     (alert.note ? `\n<b>Note:</b> ${escHtml(alert.note)}` : "");
+        let link = "";
+        let buttonText = "";
+        if (alert.exchange === "bybit") {
+            link = `intent://trade/usdt/${alert.symbol}#Intent;scheme=bybit;package=com.bybit.app;action=android.intent.action.VIEW;end`;
+            buttonText = "📱 Open Trade";
+        } else if (alert.exchange === "binance") {
+            link = `intent://www.binance.com/en/futures/${alert.symbol}#Intent;package=com.binance.dev;action=android.intent.action.VIEW;end`;
+            buttonText = "📱 Open Trade";
+        } else if (alert.exchange === "hyperliquid") {
+            link = `https://app.hyperliquid.xyz/trade/${hlCoin(alert.symbol)}`;
+            buttonText = "📱 Open Trade";
+        } else if (alert.exchange === "okx") {
+            link = `https://www.okx.com/trade-swap/${alert.symbol.replace(/USDT$/, "").toLowerCase()}-usdt-swap`;
+            buttonText = "📱 Open Trade";
+        }
+        await axios.post(`https://api.telegram.org/bot${alert.token}/sendMessage`, {
+            chat_id: alert.chatId,
+            text: text,
+            parse_mode: "HTML",
+            disable_web_page_preview: true,
+            reply_markup: { inline_keyboard: [[{ text: buttonText, url: link }]] }
+        }, { timeout: 3000 });
+        return true;
+    } catch (e) {
+        console.error(`Errore invio alert ${alert.symbol}:`, e.response?.data || e.message);
+        return false;
+    }
+}
+
 async function checkAlerts() {
     if (alertsData.active_alerts.length === 0) return;
-
-    let changed = false;
-
-    for (let alert of alertsData.active_alerts) {
-        if (alert.triggered) continue;
-
-        try {
-            const url = alert.exchange === "binance"
-                ? `https://fapi.binance.com/fapi/v1/ticker/price?symbol=${alert.symbol}`
-                : `https://api.bybit.com/v5/market/tickers?category=linear&symbol=${alert.symbol}`;
-
-            const r = await axios.get(url);
-            const currentPrice = alert.exchange === "binance"
-                ? parseFloat(r.data.price)
-                : parseFloat(r.data.result.list[0].lastPrice);
-
+    // A tick never overlaps the previous one: if the last tick is still
+    // running, this one is skipped (not queued).
+    if (checkRunning) return;
+    checkRunning = true;
+    const started = Date.now();
+    try {
+        // Distinct pairs per exchange.
+        const byExchange = {};
+        for (const a of alertsData.active_alerts) {
+            if (a.triggered) continue;
+            (byExchange[a.exchange] ||= new Set()).add(a.symbol);
+        }
+        const exchanges = Object.keys(byExchange);
+        if (exchanges.length === 0) return;
+        // All exchanges in parallel; one failing must not block the others.
+        const settled = await Promise.allSettled(
+            exchanges.map(ex => fetchExchangePrices(ex, byExchange[ex]))
+        );
+        const prices = new Map();
+        for (let i = 0; i < exchanges.length; i++) {
+            if (settled[i].status === "fulfilled") {
+                for (const [sym, p] of settled[i].value) prices.set(sym, p);
+            }
+        }
+        // Evaluate every alert in memory against the fetched prices.
+        const crossed = [];
+        for (const alert of alertsData.active_alerts) {
+            if (alert.triggered) continue;
+            const currentPrice = prices.get(alert.symbol);
+            // No price this tick (delisted, exchange down): skip, keep
+            // lastPrice, retry next tick.
+            if (!isFinite(currentPrice)) continue;
             const precision = currentPrice < 1 ? 6 : 2;
-
             if (alert.lastPrice !== null) {
-                const crossed = (alert.lastPrice < alert.alert_price && currentPrice >= alert.alert_price) ||
-                                (alert.lastPrice > alert.alert_price && currentPrice <= alert.alert_price);
-
-                if (crossed) {
-                    const level = alert.sync_price.toFixed(precision);
-
-                    const text = `🚨 <b>${alert.symbol} Approaching level!</b>\n\n` +
-                                 `<b>Level:</b> $${level}\n` +
-                                 `<b>Current price:</b> $${currentPrice.toFixed(precision)}\n` +
-                                 `<b>Exchange:</b> ${alert.exchange.toUpperCase()}`;
-
-                    let link = "";
-                    let buttonText = "";
-
-                    if (alert.exchange === "bybit") {
-                        link = `intent://trade/usdt/${alert.symbol}#Intent;scheme=bybit;package=com.bybit.app;action=android.intent.action.VIEW;end`;
-                        buttonText = "📱 Open Trade";
-                    } else if (alert.exchange === "binance") {
-                        link = `intent://www.binance.com/en/futures/${alert.symbol}#Intent;package=com.binance.dev;action=android.intent.action.VIEW;end`;
-                        buttonText = "📱 Open Trade";
-                    }
-
-                    const replyMarkup = {
-                        inline_keyboard: [[
-                            {
-                                text: buttonText,
-                                url: link
-                            }
-                        ]]
-                    };
-
-                    await axios.post(`https://api.telegram.org/bot${alert.token}/sendMessage`, {
-                        chat_id: alert.chatId,
-                        text: text,
-                        parse_mode: "HTML",
-                        disable_web_page_preview: true,
-                        reply_markup: replyMarkup
-                    });
-
-                    alert.triggered = true;
+                const isCrossed = (alert.lastPrice < alert.alert_price && currentPrice >= alert.alert_price) ||
+                                  (alert.lastPrice > alert.alert_price && currentPrice <= alert.alert_price);
+                if (isCrossed) crossed.push({ alert, currentPrice, precision });
+                else alert.lastPrice = currentPrice;
+            } else {
+                alert.lastPrice = currentPrice;
+            }
+        }
+        // Send the Telegram messages in parallel, 10 at a time. Only a
+        // delivered message marks the alert triggered; a failed send
+        // leaves lastPrice untouched, so the next tick sees the crossing
+        // again and retries.
+        let changed = false;
+        for (let i = 0; i < crossed.length; i += 10) {
+            const chunk = crossed.slice(i, i + 10);
+            const oks = await Promise.all(chunk.map(c => sendAlertMessage(c.alert, c.currentPrice, c.precision)));
+            for (let j = 0; j < chunk.length; j++) {
+                if (oks[j]) {
+                    chunk[j].alert.triggered = true;
+                    chunk[j].alert.lastPrice = chunk[j].currentPrice;
                     changed = true;
                 }
             }
-
-            alert.lastPrice = currentPrice;
-        } catch (e) {
-            console.error(`Errore prezzo ${alert.symbol}:`, e.message);
         }
-    }
-
-    if (changed) {
-        alertsData.active_alerts = alertsData.active_alerts.filter(a => !a.triggered);
-        saveData();
+        if (changed) {
+            alertsData.active_alerts = alertsData.active_alerts.filter(a => !a.triggered);
+            saveData();
+        }
+    } catch (e) {
+        console.error("Errore checkAlerts:", e.message);
+    } finally {
+        lastCheckMs = Date.now() - started;
+        checkRunning = false;
     }
 }
 
