@@ -307,6 +307,20 @@ function breakLevelLine(alertPrice, syncPrice) {
     return `\n<b>Level to break:</b> $${syncPrice.toFixed(syncPrice < 1 ? 6 : 2)}`;
 }
 
+// DISTANCE 2027-01-01 — how far (in %) the price still is from the
+// level to break. The current price itself is stale by the time the
+// user reads the message, so the trigger shows the distance instead.
+// In % only: in $ it is unreadable on small prices. Shown only when
+// there is a distinct break level (same condition as the "Level to
+// break" line).
+function breakDistanceLine(alertPrice, syncPrice, currentPrice) {
+    if (syncPrice == null || !isFinite(syncPrice)) return "";
+    if (Math.abs(syncPrice - alertPrice) < 1e-9) return "";
+    if (!currentPrice || !isFinite(currentPrice) || currentPrice <= 0) return "";
+    const pct = Math.abs(syncPrice - currentPrice) / currentPrice * 100;
+    return `\n<b>Distance to break:</b> ${pct.toFixed(2)}%`;
+}
+
 app.post("/set_alert", async (req, res) => {
     const { device_id, exchange, symbol, token, chatId } = req.body;
     // FIX 2026-12-22 - the app used to send `price`, the server only read
@@ -731,8 +745,8 @@ async function sendAlertMessage(alert, currentPrice, precision) {
         const remaining = Math.max(0, countUserAlerts(alert.chatId, alert.device_id) - 1);
         const text = `🚨 <b>${alert.symbol} Approaching level!</b>\n\n` +
                      `<b>Level:</b> $${level}` +
-                     breakLevelLine(alert.alert_price, alert.sync_price) + `\n` +
-                     `<b>Current price:</b> $${currentPrice.toFixed(precision)}\n` +
+                     breakLevelLine(alert.alert_price, alert.sync_price) +
+                     breakDistanceLine(alert.alert_price, alert.sync_price, currentPrice) + `\n` +
                      `<b>Exchange:</b> ${alert.exchange.toUpperCase()}` +
                      `\n<b>Note:</b> ${escHtml(alert.note || "")}` +
                      `\n<b>Active alerts:</b> ${remaining}`;
