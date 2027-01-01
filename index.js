@@ -20,6 +20,22 @@ app.use((req, res, next) => {
 const PORT = process.env.PORT || 10000;
 const ALERT_FILE = process.env.RENDER ? "/data/alerts.json" : path.join(__dirname, "alerts.json");
 
+// === DATABASE POSTGRES (2027-01-01) ===
+// Render's disk is ephemeral: alerts saved in JSON files are lost on
+// every restart/redeploy. With DATABASE_URL set (a Render Postgres
+// instance), the server keeps everything in one table instead:
+//   srazu_state (key TEXT PRIMARY KEY, value JSONB)
+// with three rows — "alerts", "trials", "pro_users" — and the in-memory
+// objects stay the source of truth while running, so the price checks
+// (batched, in memory) don't change at all. Without DATABASE_URL the
+// server works exactly as before, with the JSON files.
+let Pool = null;
+try { ({ Pool } = require("pg")); } catch (e) { console.error("⚠️ Modulo pg non installato — uso i file JSON. Esegui npm install."); }
+let dbMode = "files";       // "files" or "postgres"
+let dbLastError = null;
+let dbPool = null;
+let dbSaveChain = Promise.resolve();
+
 let alertsData = { active_alerts: [] };
 
 // Carica dati all'avvio
@@ -28,7 +44,7 @@ function loadData() {
         if (fs.existsSync(ALERT_FILE)) {
             alertsData = JSON.parse(fs.readFileSync(ALERT_FILE, "utf8"));
             if (!alertsData.active_alerts) alertsData.active_alerts = [];
-            console.log(`📂 Database caricato: ${alertsData.active_alerts.length} alert.`);
+            console.log(`📂 File alerts.json caricato: ${alertsData.active_alerts.length} alert.`);
         } else {
             console.log("🆕 File alerts.json non trovato. Creazione nuovo.");
             saveData();
@@ -41,6 +57,7 @@ function loadData() {
 
 let alertFilePath = ALERT_FILE;
 function saveData() {
+    if (dbMode === "postgres") return dbSave("alerts", alertsData);
     try {
         fs.writeFileSync(alertFilePath, JSON.stringify(alertsData, null, 2));
     } catch (e) {
@@ -49,13 +66,12 @@ function saveData() {
         // and survive a restart on a normal disk.
         if (alertFilePath !== path.join(__dirname, "alerts.json")) {
             alertFilePath = path.join(__dirname, "alerts.json");
-            try { fs.writeFileSync(alertFilePath, JSON.stringify(alertsData, null, 2)); return; } catch (e2) {}
+            try { fs.writeFileSync(alertFilePath, JSON.stringify(alertsData, null, 2)); return Promise.resolve(); } catch (e2) {}
         }
         console.error("❌ Errore salvataggio:", e.message);
     }
+    return Promise.resolve();
 }
-
-loadData();
 
 // === FREE TRIAL (2026-12-26) ===
 // The free app lets a user set 5 alerts for free, then requires Pro.
@@ -77,17 +93,18 @@ function loadTrials() {
 }
 let trialFilePath = TRIAL_FILE;
 function saveTrials() {
+    if (dbMode === "postgres") return dbSave("trials", trialsData);
     try {
         fs.writeFileSync(trialFilePath, JSON.stringify(trialsData, null, 2));
     } catch (e) {
         if (trialFilePath !== path.join(__dirname, "trials.json")) {
             trialFilePath = path.join(__dirname, "trials.json");
-            try { fs.writeFileSync(trialFilePath, JSON.stringify(trialsData, null, 2)); return; } catch (e2) {}
+            try { fs.writeFileSync(trialFilePath, JSON.stringify(trialsData, null, 2)); return Promise.resolve(); } catch (e2) {}
         }
         console.error("❌ Errore salvataggio trial:", e.message);
     }
+    return Promise.resolve();
 }
-loadTrials();
 // === PRO USERS (pagamenti Stripe) ===
 // Who paid, recorded HERE on the server: chat ID Telegram (or device ID).
 // Filled by the Stripe webhook below. The app NEVER decides this itself —
@@ -106,17 +123,78 @@ function loadProUsers() {
 }
 let proFilePath = PRO_FILE;
 function saveProUsers() {
+    if (dbMode === "postgres") return dbSave("pro_users", proUsers);
     try {
         fs.writeFileSync(proFilePath, JSON.stringify(proUsers, null, 2));
     } catch (e) {
         if (proFilePath !== path.join(__dirname, "pro_users.json")) {
             proFilePath = path.join(__dirname, "pro_users.json");
-            try { fs.writeFileSync(proFilePath, JSON.stringify(proUsers, null, 2)); return; } catch (e2) {}
+            try { fs.writeFileSync(proFilePath, JSON.stringify(proUsers, null, 2)); return Promise.resolve(); } catch (e2) {}
         }
         console.error("❌ Errore salvataggio pro users:", e.message);
     }
+    return Promise.resolve();
 }
-loadProUsers();
+// One database write, serialized: saves are rare (an alert set, a
+// trial used, a payment), but two of them overlapping could land out
+// of order and overwrite a newer state with an older one. Never
+// rejects — a failed write is logged and reported in /health.
+function dbSave(key, value) {
+    if (!dbPool) return Promise.resolve();
+    const run = async () => {
+        try {
+            await dbPool.query(
+                "INSERT INTO srazu_state (key, value) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+                [key, value]
+            );
+            dbLastError = null;
+        } catch (e) {
+            dbLastError = e.message;
+            console.error(`❌ Errore salvataggio DB (${key}):`, e.message);
+        }
+    };
+    dbSaveChain = dbSaveChain.then(run, run);
+    return dbSaveChain;
+}
+
+// Runs once at startup, before the server listens: with DATABASE_URL
+// it connects to Postgres (creating the table if needed) and loads the
+// three rows; if the database is empty it seeds it from the JSON files,
+// so nothing is lost when switching over. Without DATABASE_URL, or if
+// the database cannot be reached, it falls back to the files and says
+// so loudly — the server always starts.
+async function initStorage() {
+    if (process.env.DATABASE_URL && Pool) {
+        try {
+            dbPool = new Pool({ connectionString: process.env.DATABASE_URL, ssl: { rejectUnauthorized: false } });
+            await dbPool.query("CREATE TABLE IF NOT EXISTS srazu_state (key TEXT PRIMARY KEY, value JSONB NOT NULL)");
+            const res = await dbPool.query("SELECT key, value FROM srazu_state");
+            const rows = {};
+            for (const r of res.rows) rows[r.key] = r.value;
+            if (Object.keys(rows).length === 0) {
+                loadData(); loadTrials(); loadProUsers();
+                await dbSave("alerts", alertsData);
+                await dbSave("trials", trialsData);
+                await dbSave("pro_users", proUsers);
+                console.log("🗄️ Database PostgreSQL collegato (inizializzato dai file).");
+            } else {
+                if (rows.alerts) alertsData = rows.alerts;
+                if (rows.trials) trialsData = rows.trials;
+                if (rows.pro_users) proUsers = rows.pro_users;
+                if (!alertsData.active_alerts) alertsData.active_alerts = [];
+                console.log(`🗄️ Database PostgreSQL collegato: ${alertsData.active_alerts.length} alert, ${Object.keys(trialsData).length} trial, ${Object.keys(proUsers).length} Pro.`);
+            }
+            dbMode = "postgres";
+            return;
+        } catch (e) {
+            dbLastError = e.message;
+            console.error("❌ Database non raggiungibile, uso i file JSON:", e.message);
+            if (dbPool) { try { await dbPool.end(); } catch (_) {} dbPool = null; }
+        }
+    }
+    loadData(); loadTrials(); loadProUsers();
+    console.log(`📂 File JSON: ${alertsData.active_alerts.length} alert.`);
+}
 function isPro(chatId, device_id) {
     const key = trialKey(chatId, device_id);
     const entry = key && proUsers[key];
@@ -168,19 +246,35 @@ app.post("/set_alert", async (req, res) => {
     const finalAlertPrice = Number(rawAlertPrice);
     const finalSyncPrice = Number(rawSyncPrice ?? finalAlertPrice);
 
+    // SYNC 2027-01-01 — one alert per pair per USER, not per device.
+    // The alert belongs to the Telegram chat ID (same on phone, PC and
+    // tablet), so setting the same pair on a second device UPDATES the
+    // alert instead of creating a second one that would fire twice.
+    // Without a chat ID it falls back to the device ID (per-device).
+    const ownerKey = trialKey(chatId, device_id);
+    // Was there already an alert for this pair? A re-set (same pair,
+    // new price — e.g. changing the level from the panel) is a MOVE,
+    // not a new alert, so it must NOT eat another free trial alert.
+    // The drag already sends trial_use:false; the panel Set must not
+    // count twice either. Capture it before the filter removes it.
+    const hadAlert = alertsData.active_alerts.some(a =>
+        trialKey(a.chatId, a.device_id) === ownerKey && a.symbol === upperSymbol
+    );
     alertsData.active_alerts = alertsData.active_alerts.filter(a =>
-        !(a.device_id === device_id && a.symbol === upperSymbol)
+        !(trialKey(a.chatId, a.device_id) === ownerKey && a.symbol === upperSymbol)
     );
 
     if (finalAlertPrice === null || finalAlertPrice === undefined || finalAlertPrice === 0) {
-        saveData();
+        await saveData();
         return res.json({ status: "removed" });
     }
 
     // Free-trial enforcement: only a NEW alert set counts, and only for
     // non-Pro users. A user who already used 5 trial alerts is rejected
     // here, on the server — the app cannot override it by clearing data.
-    if (!isPro(chatId, device_id) && req.body.trial_use === true) {
+    // A re-set of a pair that already had an alert is a move, not a new
+    // alert, so it never counts (hadAlert).
+    if (!isPro(chatId, device_id) && req.body.trial_use === true && !hadAlert) {
         const key = trialKey(chatId, device_id);
         if (key) {
             const rec = trialsData[key] || { used: 0 };
@@ -191,10 +285,15 @@ app.post("/set_alert", async (req, res) => {
             rec.lastUsed = new Date().toISOString();
             if (!rec.firstUsed) rec.firstUsed = rec.lastUsed;
             trialsData[key] = rec;
-            saveTrials();
+            await saveTrials();
         }
     }
 
+    // SYNC 2027-01-01 — the server's timestamp for this alert. The app
+    // compares it with its own last change (last-write-wins), and the
+    // response carries it back so the app can align its clock to the
+    // server's instead of comparing two different clocks.
+    const alertUpdatedAt = Date.now();
     alertsData.active_alerts.push({
         device_id: device_id || "unknown",
         exchange: lowerExchange,
@@ -205,35 +304,57 @@ app.post("/set_alert", async (req, res) => {
         chatId: chatId,
         note: note,
         triggered: false,
-        lastPrice: null
+        lastPrice: null,
+        // SYNC 2027-01-01 — when this alert was last set or moved.
+        // The app compares it with its own last change so the newest
+        // version wins when two devices touched the same alert.
+        updated_at: alertUpdatedAt
     });
 
-    saveData();
+    await saveData();
 
-    // Conferma Telegram in inglese
-    const confirmLevel = finalSyncPrice.toFixed(finalSyncPrice < 1 ? 6 : 2);
-    const confirmText = `✅ <b>Alert Activated</b>\n\n` +
-                        `<b>Pair:</b> ${upperSymbol}\n` +
-                        `<b>Alert level:</b> $${confirmLevel}\n` +
-                        `<b>Exchange:</b> ${lowerExchange.toUpperCase()}` +
-                        (note ? `\n<b>Note:</b> ${escHtml(note)}` : "");
+    // Conferma Telegram in inglese. Skipped when the app re-sends an
+    // alert it already activated (a sync re-push or a drag): the user
+    // would get an "Alert Activated" for a change they already made.
+    if (req.body.quiet !== true) {
+        // The confirmation shows the ALERT level (the price that will
+        // trigger it), not the sync-line price. The sync price is only
+        // where the green line sits on the chart.
+        const confirmLevel = finalAlertPrice.toFixed(finalAlertPrice < 1 ? 6 : 2);
+        const confirmText = `✅ <b>Alert Activated</b>\n\n` +
+                            `<b>Pair:</b> ${upperSymbol}\n` +
+                            `<b>Alert level:</b> $${confirmLevel}\n` +
+                            `<b>Exchange:</b> ${lowerExchange.toUpperCase()}` +
+                            (note ? `\n<b>Note:</b> ${escHtml(note)}` : "");
 
-    try {
-        await axios.post(`https://api.telegram.org/bot${cleanToken}/sendMessage`, {
-            chat_id: chatId,
-            text: confirmText,
-            parse_mode: "HTML"
-        });
-    } catch (e) {
-        console.error("❌ Errore conferma Telegram:", e.response?.data || e.message);
+        try {
+            await axios.post(`https://api.telegram.org/bot${cleanToken}/sendMessage`, {
+                chat_id: chatId,
+                text: confirmText,
+                parse_mode: "HTML"
+            });
+        } catch (e) {
+            console.error("❌ Errore conferma Telegram:", e.response?.data || e.message);
+        }
     }
 
-    res.json({ status: "ok" });
+    res.json({ status: "ok", updated_at: alertUpdatedAt });
+});
+
+// SYNC 2027-01-01 — the app's alerts for one user (Telegram chat ID,
+// else device ID), so an alert set on the PC shows up on the phone and
+// can be moved or deleted from there. The server is the source of truth:
+// one alert per pair per user, with updated_at for last-write-wins.
+app.get("/alerts", (req, res) => {
+    const ownerKey = trialKey(req.query.chatId, req.query.device_id);
+    if (!ownerKey) return res.json({ status: "ok", alerts: [] });
+    const mine = alertsData.active_alerts.filter(a => trialKey(a.chatId, a.device_id) === ownerKey);
+    res.json({ status: "ok", alerts: mine });
 });
 
 app.get("/debug", (req, res) => res.json(alertsData));
 
-app.get("/health", (req, res) => res.json({ status: "ok", active_alerts: alertsData.active_alerts.length, trial_users: Object.keys(trialsData).length, pro_users: Object.keys(proUsers).length, last_check_ms: lastCheckMs }));
+app.get("/health", (req, res) => res.json({ status: "ok", active_alerts: alertsData.active_alerts.length, trial_users: Object.keys(trialsData).length, pro_users: Object.keys(proUsers).length, last_check_ms: lastCheckMs, db: dbMode, db_error: dbLastError }));
 
 // How many free trial alerts this user (Telegram chat ID, else device ID)
 // has already used. The app reads this on startup so its local count can
@@ -247,7 +368,7 @@ app.get("/trial_status", (req, res) => {
 // cancelled). The app's payment links carry ?client_reference_id=<Telegram
 // chat ID or device ID>, so Stripe tells us WHO paid. Signature verified
 // with STRIPE_WEBHOOK_SECRET (Render env var). No secret = rejected.
-app.post("/stripe-webhook", express.raw({ type: "application/json" }), (req, res) => {
+app.post("/stripe-webhook", express.raw({ type: "application/json" }), async (req, res) => {
     const secret = process.env.STRIPE_WEBHOOK_SECRET;
     if (!secret) return res.status(400).json({ error: "webhook not configured" });
     let event;
@@ -267,7 +388,7 @@ app.post("/stripe-webhook", express.raw({ type: "application/json" }), (req, res
         : "device:" + String(ref);
     if (event.type === "checkout.session.completed" && key) {
         proUsers[key] = { since: new Date().toISOString(), source: "stripe", subscription: obj.subscription || null, customer: obj.customer || null };
-        saveProUsers();
+        await saveProUsers();
         console.log(`✅ Pro attivato per ${key}`);
     } else if ((event.type === "customer.subscription.created" || event.type === "customer.subscription.updated") && obj.id) {
         // The subscription itself carries the paid-period end date. Keep it
@@ -285,7 +406,7 @@ app.post("/stripe-webhook", express.raw({ type: "application/json" }), (req, res
                 }
             }
         }
-        saveProUsers();
+        await saveProUsers();
     } else if (event.type === "invoice.paid" && obj.subscription) {
         // Renewal: the paid invoice carries the new period end.
         const end = obj.lines?.data?.[0]?.period?.end || null;
@@ -296,12 +417,12 @@ app.post("/stripe-webhook", express.raw({ type: "application/json" }), (req, res
                 console.log(`🔄 Pro rinnovato per ${k}: scade ${new Date(end * 1000).toISOString().slice(0, 10)}`);
             }
         }
-        saveProUsers();
+        await saveProUsers();
     } else if (event.type === "customer.subscription.deleted" && obj.id) {
         for (const k of Object.keys(proUsers)) {
             if (proUsers[k].subscription === obj.id) { delete proUsers[k]; console.log(`🚫 Pro rimosso per ${k} (abbonamento cancellato)`); }
         }
-        saveProUsers();
+        await saveProUsers();
     }
     res.json({ received: true });
 });
@@ -426,7 +547,9 @@ async function fetchPerSymbol(exchange, symbols) {
 // message was delivered; false leaves the alert to retry next tick.
 async function sendAlertMessage(alert, currentPrice, precision) {
     try {
-        const level = alert.sync_price.toFixed(precision);
+        // The trigger message shows the ALERT level (the price that was
+        // crossed), not the sync-line price.
+        const level = alert.alert_price.toFixed(precision);
         const text = `🚨 <b>${alert.symbol} Approaching level!</b>\n\n` +
                      `<b>Level:</b> $${level}\n` +
                      `<b>Current price:</b> $${currentPrice.toFixed(precision)}\n` +
@@ -533,8 +656,11 @@ async function checkAlerts() {
     }
 }
 
-setInterval(checkAlerts, 5000);
-
-app.listen(PORT, () => {
-    console.log(`🚀 Server pronto sulla porta ${PORT}`);
-});
+async function startServer() {
+    await initStorage();
+    setInterval(checkAlerts, 5000);
+    app.listen(PORT, () => {
+        console.log(`🚀 Server pronto sulla porta ${PORT}`);
+    });
+}
+startServer();

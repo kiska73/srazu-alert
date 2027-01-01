@@ -67,20 +67,42 @@ chat ID, step 2 immediately sends a "✅ Alert Activated" message on
 Telegram. If that confirmation does **not** arrive, the token or the
 chat ID is wrong (or the user never pressed /start on the bot).
 
+## Cross-device sync (2027-01-01)
+
+One alert per pair **per user**, not per device. The alert belongs to
+the Telegram chat ID (same on phone, PC and tablet), so setting the
+same pair on a second device **updates** the alert instead of creating
+a second one that would fire twice. Without a chat ID it falls back to
+the device ID (per-device, as before).
+
+- `GET /alerts?chatId=...&device_id=...` → `{ "status": "ok", "alerts": [...] }`
+  with each alert's `exchange`, `symbol`, `alert_price`, `sync_price`,
+  `note`, `triggered`, `lastPrice` and `updated_at` (ms, set on every
+  set/move — the app uses it for last-write-wins between devices).
+- `POST /set_alert` accepts `quiet: true` to skip the Telegram
+  confirmation (used when the app re-sends an alert that was already
+  activated, e.g. a sync re-push or a drag — the user must not get a
+  second "Alert Activated" for a change they already made). It also
+  returns `updated_at` so the app can align its clock to the server's.
+- `POST /set_alert` with `price: 0` deletes the alert — the app now
+  sends this when the user removes an alert or un-stars its pair, so
+  the other devices drop it on their next sync (before 2027-01-01 a
+  server alert could only be replaced, never deleted from the app).
+
 ## Deploy on Render (important)
 
-On 2026-12-22 the live service at `https://srazu-bot.onrender.com`
+On 2026-12-22 the live service at `https://srazu-alert.onrender.com`
 answered **404 "no-server"** — the service was not running at all,
 so no alert could ever arrive even with the field-name fix.
 
 To bring it back:
-1. Push this `server/` folder to the GitHub repo `srazu-bot`
+1. Push this `server/` folder to the GitHub repo `srazu-alert`
    (files: `index.js`, `package.json`, `alerts.json`).
-2. In Render, check the service `srazu-bot`: it must be a **Web
+2. In Render, check the service `srazu-alert`: it must be a **Web
    Service**, build command `npm install`, start command
    `npm start`, and it must be deployed from that repo. If the
    service was deleted or suspended, create it again.
-3. After deploy, open `https://srazu-bot.onrender.com/health` —
+3. After deploy, open `https://srazu-alert.onrender.com/health` —
    it must answer `{"status":"ok","active_alerts":0}`. If it still
    answers 404, Render has not deployed anything at that address.
 4. Then set one alert from the app: you must receive the
@@ -91,6 +113,43 @@ Note: on Render's free plan the service sleeps after ~15 minutes
 without traffic, so alerts can be late. The paid plan (~$7/month)
 keeps it awake — that is the cost the 9€/month alert subscription
 is meant to cover.
+
+## Database PostgreSQL (2027-01-01) — alerts survive restarts
+
+Render's disk is ephemeral: alerts, trial counts and Pro grants saved
+in the JSON files are lost on every restart/redeploy. With a Postgres
+database they survive everything.
+
+### Setup (una volta sola, su Render)
+
+1. Render Dashboard → New → PostgreSQL. Name it e.g. `srazu-db`.
+   The free plan lasts 90 days; after that it is about $6/month.
+   (Cheaper alternative, no database: a persistent disk on the web
+   service, ~$0.25/month for 1 GB mounted at `/data` — the server
+   already writes the JSON files there when `RENDER` is set.)
+2. Open the database → copy the **Internal Database URL**
+   (starts with `postgres://...`).
+3. Open the web service `srazu-bot` → Environment → add
+   `DATABASE_URL` with that URL → redeploy.
+4. After deploy, open `https://srazu-alert.onrender.com/health` —
+   it must say `"db": "postgres"`. If it says `"db": "files"`,
+   the database is not connected (wrong URL, or the database was
+   not created) and the server is using the JSON files, which are
+   lost on restart. `db_error` in the same answer says why.
+
+### Come funziona
+
+- One table, `srazu_state (key TEXT PRIMARY KEY, value JSONB)`,
+  with three rows: `alerts`, `trials`, `pro_users`. The server
+  keeps working in memory (the price checks are unchanged, still
+  batched and in memory) and saves to the database on every change.
+- On the first start with the database, the server copies whatever
+  the JSON files hold into it, so nothing is lost switching over.
+- Without `DATABASE_URL` the server works exactly as before, with
+  the JSON files — and if the database cannot be reached at startup
+  it falls back to the files instead of crashing.
+- Deleting `DATABASE_URL` (or pointing it at a fresh empty
+  database) starts over from the files.
 
 ## Free trial (5 alert gratis)
 
@@ -112,7 +171,7 @@ passano da Stripe, non da Google Play.
    (versione gratis). L'app aggiunge da sola
    `?client_reference_id=<chat ID Telegram o device ID>` al link.
 4. Developers → Webhooks → Add endpoint:
-   URL `https://srazu-bot.onrender.com/stripe-webhook`, eventi
+   URL `https://srazu-alert.onrender.com/stripe-webhook`, eventi
    `checkout.session.completed`, `customer.subscription.created`,
    `customer.subscription.updated`, `customer.subscription.deleted`
    e `invoice.paid`.
