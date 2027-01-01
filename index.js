@@ -296,6 +296,17 @@ function deleteAlertPhoto(filePath) {
 // <, > or & can't break the message.
 function escHtml(s) { return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;"); }
 
+// LEVEL TO BREAK 2027-01-01 — the yellow (sync) line is the level to
+// break: the app sends it as sync_price with set_alert. Show it after
+// the alert level, but only when it differs from the alert level —
+// otherwise it would repeat the same price (no sync line placed means
+// sync_price == alert_price).
+function breakLevelLine(alertPrice, syncPrice) {
+    if (syncPrice == null || !isFinite(syncPrice)) return "";
+    if (Math.abs(syncPrice - alertPrice) < 1e-9) return "";
+    return `\n<b>Level to break:</b> $${syncPrice.toFixed(syncPrice < 1 ? 6 : 2)}`;
+}
+
 app.post("/set_alert", async (req, res) => {
     const { device_id, exchange, symbol, token, chatId } = req.body;
     // FIX 2026-12-22 - the app used to send `price`, the server only read
@@ -368,7 +379,8 @@ app.post("/set_alert", async (req, res) => {
                 const delLevel = oldAlert.alert_price.toFixed(oldAlert.alert_price < 1 ? 6 : 2);
                 const delText = `🗑️ <b>Alert Deleted</b>\n\n` +
                                 `<b>Pair:</b> ${upperSymbol}\n` +
-                                `<b>Level was:</b> $${delLevel}\n` +
+                                `<b>Level was:</b> $${delLevel}` +
+                                breakLevelLine(oldAlert.alert_price, oldAlert.sync_price) + `\n` +
                                 `<b>Exchange:</b> ${lowerExchange.toUpperCase()}` +
                                 `\n<b>Note:</b> ${escHtml(oldAlert.note || "")}` +
                                 `\n<b>Active alerts:</b> ${countUserAlerts(chatId, device_id)}`;
@@ -455,7 +467,8 @@ app.post("/set_alert", async (req, res) => {
             const levelLabel = isModification ? 'New level:' : 'Alert level:';
             const confirmText = `${title}\n\n` +
                                 `<b>Pair:</b> ${upperSymbol}\n` +
-                                `<b>${levelLabel}</b> $${confirmLevel}\n` +
+                                `<b>${levelLabel}</b> $${confirmLevel}` +
+                                breakLevelLine(finalAlertPrice, finalSyncPrice) + `\n` +
                                 `<b>Exchange:</b> ${lowerExchange.toUpperCase()}` +
                                 `\n<b>Note:</b> ${escHtml(note)}` +
                                 `\n<b>Active alerts:</b> ${countUserAlerts(chatId, device_id)}`;
@@ -717,7 +730,8 @@ async function sendAlertMessage(alert, currentPrice, precision) {
         const level = alert.alert_price.toFixed(precision);
         const remaining = Math.max(0, countUserAlerts(alert.chatId, alert.device_id) - 1);
         const text = `🚨 <b>${alert.symbol} Approaching level!</b>\n\n` +
-                     `<b>Level:</b> $${level}\n` +
+                     `<b>Level:</b> $${level}` +
+                     breakLevelLine(alert.alert_price, alert.sync_price) + `\n` +
                      `<b>Current price:</b> $${currentPrice.toFixed(precision)}\n` +
                      `<b>Exchange:</b> ${alert.exchange.toUpperCase()}` +
                      `\n<b>Note:</b> ${escHtml(alert.note || "")}` +
