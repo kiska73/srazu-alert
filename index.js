@@ -759,7 +759,14 @@ async function sendAlertMessage(alert, currentPrice, precision) {
             link = `intent://www.binance.com/en/futures/${alert.symbol}#Intent;package=com.binance.dev;action=android.intent.action.VIEW;end`;
             buttonText = "📱 Open Trade";
         } else if (alert.exchange === "hyperliquid") {
-            link = `https://app.hyperliquid.xyz/trade/${hlCoin(alert.symbol)}`;
+            // HYPERLIQUID APP 2027-01-02 — open the installed Hyperliquid
+            // app (already logged in) instead of the website in the
+            // browser, where the wallet has to be reconnected. Android
+            // intent targeting the official app (package
+            // xyz.hyperliquid.app); if the app is not installed it falls
+            // back to the website.
+            const hlWeb = `https://app.hyperliquid.xyz/trade/${hlCoin(alert.symbol)}`;
+            link = `intent://app.hyperliquid.xyz/trade/${hlCoin(alert.symbol)}#Intent;scheme=https;package=xyz.hyperliquid.app;action=android.intent.action.VIEW;S.browser_fallback_url=${encodeURIComponent(hlWeb)};end`;
             buttonText = "📱 Open Trade";
         } else if (alert.exchange === "okx") {
             link = `https://www.okx.com/trade-swap/${alert.symbol.replace(/USDT$/, "").toLowerCase()}-usdt-swap`;
